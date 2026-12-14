@@ -1,0 +1,401 @@
+import csv
+import os
+import random
+import numpy as np
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+from PIL import Image
+from torch.utils.data import Dataset, DataLoader
+from torchvision import models, transforms
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+IMG_SIZE      = 224
+BATCH_SIZE    = 8
+EPOCHS        = 15
+LR            = 1e-4
+LEVEL_HEIGHTS = [0.20, 1.70, 3.20, 4.70]
+MODEL_PATH    = "rack_occupancy_multiview_resnet18.pth"
+PLOTS_DIR     = "results_plots"
+SEED          = 42
+
+# Reproducibility
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+# Auto-detect dataset directory
+if os.path.isfile("labels.csv"):
+    DATA_DIR = "."
+elif os.path.isfile(os.path.join("rack_occupancy_dataset", "labels.csv")):
+    DATA_DIR = "rack_occupancy_dataset"
+else:
+    raise FileNotFoundError(
+        "Could not find 'labels.csv' in '.' or './rack_occupancy_dataset'. "
+        "Place this file inside (or next to) your unzipped rack_occupancy_dataset folder."
+    )
+
+os.makedirs(PLOTS_DIR, exist_ok=True)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device} | Dataset root: {os.path.abspath(DATA_DIR)}")
+
+# ==============================================================================
+# 1. LOAD DATASET & 80/20 SPLIT
+# ==============================================================================
+samples = []
+slot_cols = [f"L{l}_S{s}" for l in range(4) for s in range(3)]
+with open(os.path.join(DATA_DIR, "labels.csv"), "r") as f:
+    reader = csv.DictReader(f)
+    for row in reader:
+        imgs = [
+            os.path.join(DATA_DIR, "images", row["img_flat"]),
+            os.path.join(DATA_DIR, "images", row["img_mid"]),
+            os.path.join(DATA_DIR, "images", row["img_high"]),
+        ]
+        labels = [float(row[c]) for c in slot_cols]
+        samples.append((imgs, labels))
+
+rng = random.Random(SEED)
+rng.shuffle(samples)
+split_idx = int(len(samples) * 0.8)
+train_samples = samples[:split_idx]
+val_samples   = samples[split_idx:]
+print(
+    f"Loaded {len(samples)} rack configs ({len(samples) * 3} images) | "
+    f"Train: {len(train_samples)} | Val: {len(val_samples)}"
+)
+
+# ==============================================================================
+# 2. DATASET, DATALOADERS & MODEL DEFINITION
+# ==============================================================================
+class RackMultiViewDataset(Dataset):
+    def __init__(self, items, transform):
+        self.items = items
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, idx):
+        img_paths, labels = self.items[idx]
+        views = [self.transform(Image.open(p).convert("RGB")) for p in img_paths]
+        return torch.stack(views, dim=0), torch.tensor(labels, dtype=torch.float32)
+
+class MultiViewRackClassifier(nn.Module):
+    def __init__(self, num_slots=12, pretrained=True):
+        super().__init__()
+        weights = models.ResNet18_Weights.DEFAULT if pretrained else None
+        backbone = models.resnet18(weights=weights)
+        feat_dim = backbone.fc.in_features
+        backbone.fc = nn.Identity()
+        self.backbone = backbone
+        self.head = nn.Linear(feat_dim * 3, num_slots)
+
+    def extract_features(self, x):
+        b, v, c, h, w = x.shape
+        feats = self.backbone(x.view(b * v, c, h, w))
+        return feats.view(b, v * feats.shape[-1])  # (B, 1536)
+
+    def forward(self, x):
+        return self.head(self.extract_features(x))
+
+train_tf = transforms.Compose([
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.ColorJitter(brightness=0.25, contrast=0.25, saturation=0.15),
+    transforms.ToTensor(),
+    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+])
+
+val_tf = transforms.Compose([
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.ToTensor(),
+    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+])
+
+train_loader = DataLoader(RackMultiViewDataset(train_samples, train_tf), batch_size=BATCH_SIZE, shuffle=True)
+val_loader   = DataLoader(RackMultiViewDataset(val_samples, val_tf), batch_size=BATCH_SIZE, shuffle=False)
+all_loader   = DataLoader(RackMultiViewDataset(samples, val_tf), batch_size=BATCH_SIZE, shuffle=False)
+
+def get_features_and_counts(model_obj, loader):
+    feats_list, counts_list = [], []
+    model_obj.eval()
+    with torch.no_grad():
+        for views, targets in loader:
+            f = model_obj.extract_features(views.to(device)).cpu().numpy()
+            feats_list.append(f)
+            counts_list.append(targets.sum(dim=1).numpy().astype(int))
+    return np.concatenate(feats_list, axis=0), np.concatenate(counts_list, axis=0)
+
+def compute_pca_2d(X):
+    """Pure NumPy 2D PCA via SVD (no scikit-learn required)."""
+    X_centered = X - X.mean(axis=0, keepdims=True)
+    _, _, vt = np.linalg.svd(X_centered, full_matrices=False)
+    return X_centered @ vt[:2].T
+
+# ==============================================================================
+# 3. EXTRACT RAW PRE-TRAINED FEATURES (BEFORE TRAINING)
+# ==============================================================================
+model = MultiViewRackClassifier(num_slots=12, pretrained=True).to(device)
+print("Extracting raw pre-trained features (before training)...")
+raw_feats, occ_counts = get_features_and_counts(model, all_loader)
+
+# ==============================================================================
+# 4. TRAINING & VALIDATION LOOP
+# ==============================================================================
+criterion = nn.BCEWithLogitsLoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+
+train_loss_hist = []
+val_loss_hist = []
+val_slot_acc_hist = []
+val_exact_acc_hist = []
+val_level_acc_hist = {lvl: [] for lvl in range(4)}
+
+best_acc = 0.0
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    tr_loss = 0.0
+    for views, targets in train_loader:
+        views, targets = views.to(device), targets.to(device)
+        optimizer.zero_grad()
+        loss = criterion(model(views), targets)
+        loss.backward()
+        optimizer.step()
+        tr_loss += loss.item() * views.size(0)
+    tr_loss /= len(train_samples)
+
+    model.eval()
+    v_loss = 0.0
+    correct_per_slot = torch.zeros(12)
+    exact_match = 0
+    total_configs = 0
+
+    with torch.no_grad():
+        for views, targets in val_loader:
+            views, targets = views.to(device), targets.to(device)
+            logits = model(views)
+            v_loss += criterion(logits, targets).item() * views.size(0)
+            preds = (torch.sigmoid(logits) > 0.5).float()
+            matches = (preds == targets).cpu()
+            correct_per_slot += matches.sum(dim=0)
+            exact_match += matches.all(dim=1).sum().item()
+            total_configs += views.size(0)
+
+    v_loss /= len(val_samples)
+    slot_acc = (correct_per_slot.sum().item() / (total_configs * 12)) * 100.0
+    exact_acc = (exact_match / total_configs) * 100.0
+
+    train_loss_hist.append(tr_loss)
+    val_loss_hist.append(v_loss)
+    val_slot_acc_hist.append(slot_acc)
+    val_exact_acc_hist.append(exact_acc)
+    for lvl in range(4):
+        lvl_acc = (correct_per_slot[lvl * 3 : (lvl + 1) * 3].mean().item() / total_configs) * 100.0
+        val_level_acc_hist[lvl].append(lvl_acc)
+
+    print(
+        f"Epoch {epoch:02d}/{EPOCHS} | Train Loss: {tr_loss:.4f} | "
+        f"Val Loss: {v_loss:.4f} | Slot Acc: {slot_acc:.2f}% | "
+        f"Exact Rack Match: {exact_acc:.2f}%"
+    )
+    if slot_acc > best_acc:
+        best_acc = slot_acc
+        torch.save(model.state_dict(), MODEL_PATH)
+
+print(f"\nBest Validation Slot Accuracy: {best_acc:.2f}% (saved to {MODEL_PATH})")
+
+# ==============================================================================
+# 5. FINAL EVALUATION & FINE-TUNED FEATURE EXTRACTION
+# ==============================================================================
+model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
+model.eval()
+
+print("Extracting fine-tuned features (after training)...")
+ft_feats, _ = get_features_and_counts(model, all_loader)
+
+all_preds, all_targets = [], []
+with torch.no_grad():
+    for views, targets in val_loader:
+        probs = torch.sigmoid(model(views.to(device))).cpu().numpy()
+        all_preds.append((probs > 0.5).astype(np.int32))
+        all_targets.append(targets.numpy().astype(np.int32))
+
+all_preds   = np.concatenate(all_preds, axis=0)    # (N_val, 12)
+all_targets = np.concatenate(all_targets, axis=0)  # (N_val, 12)
+flat_p = all_preds.flatten()
+flat_t = all_targets.flatten()
+
+slot_acc_grid = (all_preds == all_targets).mean(axis=0).reshape(4, 3) * 100.0
+level_acc = slot_acc_grid.mean(axis=1)
+
+# ==============================================================================
+# PLOT 1: TRAINING & VALIDATION LOSS + PER-LEVEL ACCURACY OVER EPOCHS
+# ==============================================================================
+epochs_range = range(1, EPOCHS + 1)
+fig, axes = plt.subplots(1, 2, figsize=(14, 4.8))
+
+axes[0].plot(epochs_range, train_loss_hist, marker="o", label="Train Loss")
+axes[0].plot(epochs_range, val_loss_hist, marker="s", label="Validation Loss")
+axes[0].set_title("Training & Validation Loss (BCEWithLogits)")
+axes[0].set_xlabel("Epoch")
+axes[0].set_ylabel("Loss")
+axes[0].grid(True, alpha=0.3)
+axes[0].legend()
+
+level_colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]
+for lvl in range(4):
+    axes[1].plot(
+        epochs_range,
+        val_level_acc_hist[lvl],
+        marker="o",
+        color=level_colors[lvl],
+        label=f"Level {lvl} ({LEVEL_HEIGHTS[lvl]:.1f}m)",
+    )
+axes[1].set_title("Validation Accuracy per Shelf Level")
+axes[1].set_xlabel("Epoch")
+axes[1].set_ylabel("Accuracy (%)")
+axes[1].set_ylim(0, 105)
+axes[1].grid(True, alpha=0.3)
+axes[1].legend()
+
+plt.tight_layout()
+plt.savefig(os.path.join(PLOTS_DIR, "01_training_curves.png"), dpi=150)
+plt.show()
+
+# ==============================================================================
+# PLOT 2: PCA BEFORE TRAINING VS. AFTER TRAINING (PC 1 VS. PC 2)
+# ==============================================================================
+raw_pca = compute_pca_2d(raw_feats)
+ft_pca  = compute_pca_2d(ft_feats)
+
+def count_to_bucket(c):
+    if c <= 3:
+        return 0
+    elif c <= 6:
+        return 1
+    elif c <= 9:
+        return 2
+    return 3
+
+buckets = np.array([count_to_bucket(c) for c in occ_counts])
+bucket_names  = ["0–3 pallets (Low)", "4–6 pallets (Med-Low)", "7–9 pallets (Med-High)", "10–12 pallets (Full)"]
+bucket_colors = ["#d62728", "#ff7f0e", "#2ca02c", "#1f77b4"]
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.2))
+for b_idx, (b_name, b_col) in enumerate(zip(bucket_names, bucket_colors)):
+    mask = buckets == b_idx
+    axes[0].scatter(raw_pca[mask, 0], raw_pca[mask, 1], c=b_col, label=b_name, alpha=0.75, s=35)
+    axes[1].scatter(ft_pca[mask, 0],  ft_pca[mask, 1],  c=b_col, label=b_name, alpha=0.75, s=35)
+
+axes[0].set_title("Dataset Before Training (Raw Pre-trained Features)")
+axes[0].set_xlabel("PC 1")
+axes[0].set_ylabel("PC 2")
+axes[0].grid(True, alpha=0.3)
+axes[0].legend(title="Rack Fill Level")
+
+axes[1].set_title("Dataset After Training (Fine-Tuned Features)")
+axes[1].set_xlabel("PC 1")
+axes[1].set_ylabel("PC 2")
+axes[1].grid(True, alpha=0.3)
+axes[1].legend(title="Rack Fill Level")
+
+plt.tight_layout()
+plt.savefig(os.path.join(PLOTS_DIR, "02_pca_before_after.png"), dpi=150)
+plt.show()
+
+# ==============================================================================
+# PLOT 3: CONFUSION MATRIX, PER-SLOT HEATMAP & PER-LEVEL ACCURACY
+# ==============================================================================
+cm = np.array([
+    [int(((flat_t == 0) & (flat_p == 0)).sum()), int(((flat_t == 0) & (flat_p == 1)).sum())],
+    [int(((flat_t == 1) & (flat_p == 0)).sum()), int(((flat_t == 1) & (flat_p == 1)).sum())],
+])
+
+fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
+
+# 3a. Confusion Matrix
+im_cm = axes[0].imshow(cm, cmap="Blues")
+axes[0].set_title("Validation Confusion Matrix")
+axes[0].set_xlabel("Predicted Label")
+axes[0].set_ylabel("True Label")
+axes[0].set_xticks([0, 1]); axes[0].set_yticks([0, 1])
+axes[0].set_xticklabels(["Empty", "Occupied"])
+axes[0].set_yticklabels(["Empty", "Occupied"])
+for r in range(2):
+    for c in range(2):
+        color = "white" if cm[r, c] > cm.max() * 0.5 else "black"
+        axes[0].text(c, r, str(cm[r, c]), ha="center", va="center", color=color, fontsize=13, fontweight="bold")
+fig.colorbar(im_cm, ax=axes[0], fraction=0.046, pad=0.04)
+
+# 3b. Per-Slot Accuracy Heatmap
+heatmap_data = slot_acc_grid[::-1, :]
+im_hm = axes[1].imshow(heatmap_data, cmap="YlGn", vmin=50, vmax=100)
+axes[1].set_title("Accuracy per Rack Slot (%)")
+axes[1].set_xticks([0, 1, 2])
+axes[1].set_xticklabels(["Slot 0 (Left)", "Slot 1 (Center)", "Slot 2 (Right)"])
+axes[1].set_yticks([0, 1, 2, 3])
+axes[1].set_yticklabels([f"Level {l} ({LEVEL_HEIGHTS[l]:.1f}m)" for l in [3, 2, 1, 0]])
+for r in range(4):
+    for c in range(3):
+        val = heatmap_data[r, c]
+        color = "white" if val > 85 else "black"
+        axes[1].text(c, r, f"{val:.1f}%", ha="center", va="center", color=color, fontsize=11, fontweight="bold")
+fig.colorbar(im_hm, ax=axes[1], fraction=0.046, pad=0.04)
+
+# 3c. Per-Level Accuracy Bar Chart
+level_labels = [f"L{l}\n({LEVEL_HEIGHTS[l]:.1f}m)" for l in range(4)]
+bars = axes[2].bar(level_labels, level_acc, color=level_colors)
+axes[2].set_title("Average Accuracy per Shelf Level")
+axes[2].set_ylabel("Accuracy (%)")
+axes[2].set_ylim(0, 110)
+axes[2].grid(axis="y", linestyle="--", alpha=0.4)
+for bar, acc_val in zip(bars, level_acc):
+    axes[2].text(bar.get_x() + bar.get_width() / 2.0, acc_val + 2.0, f"{acc_val:.1f}%", ha="center", fontweight="bold")
+
+plt.tight_layout()
+plt.savefig(os.path.join(PLOTS_DIR, "03_confusion_and_slots.png"), dpi=150)
+plt.show()
+
+# ==============================================================================
+# PLOT 4: SAMPLE VALIDATION PREDICTIONS (3 VIEWS + PREDICTED VS TRUE GRID)
+# ==============================================================================
+num_show = min(3, len(val_samples))
+fig, axes = plt.subplots(num_show, 4, figsize=(16, 3.6 * num_show))
+if num_show == 1:
+    axes = np.expand_dims(axes, axis=0)
+
+view_titles = ["View 1: Flat (0°)", "View 2: Mid Tilt", "View 3: High Tilt"]
+for row_idx in range(num_show):
+    img_paths, _ = val_samples[row_idx]
+    true_grid = all_targets[row_idx].reshape(4, 3)[::-1, :]
+    pred_grid = all_preds[row_idx].reshape(4, 3)[::-1, :]
+
+    for col_idx in range(3):
+        img = Image.open(img_paths[col_idx]).convert("RGB")
+        axes[row_idx, col_idx].imshow(img)
+        axes[row_idx, col_idx].axis("off")
+        if row_idx == 0:
+            axes[row_idx, col_idx].set_title(view_titles[col_idx], fontsize=11, fontweight="bold")
+
+    ax_g = axes[row_idx, 3]
+    ax_g.imshow(pred_grid, cmap="Greens", vmin=0, vmax=1.2)
+    ax_g.set_xticks([0, 1, 2]); ax_g.set_xticklabels(["S0", "S1", "S2"])
+    ax_g.set_yticks([0, 1, 2, 3]); ax_g.set_yticklabels(["L3", "L2", "L1", "L0"])
+    if row_idx == 0:
+        ax_g.set_title("Predicted vs True", fontsize=11, fontweight="bold")
+
+    for r in range(4):
+        for c in range(3):
+            p_val, t_val = pred_grid[r, c], true_grid[r, c]
+            status_color = "black" if p_val == t_val else "red"
+            txt = f"{'OCC' if p_val else 'EMP'}\n({'OK' if p_val == t_val else 'ERR'})"
+            ax_g.text(c, r, txt, ha="center", va="center", color=status_color, fontsize=9, fontweight="bold")
+
+plt.suptitle("Sample Validation Predictions (Multi-View ResNet-18)", fontsize=14, fontweight="bold", y=1.01)
+plt.tight_layout()
+plt.savefig(os.path.join(PLOTS_DIR, "04_sample_predictions.png"), dpi=150, bbox_inches="tight")
+plt.show()
+
+print(f"All plots saved to: {os.path.abspath(PLOTS_DIR)}")

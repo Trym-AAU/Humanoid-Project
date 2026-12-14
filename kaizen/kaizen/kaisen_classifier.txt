@@ -1,0 +1,392 @@
+"""
+Drawer Object Counter — Complete End-to-End Training & Evaluation Script (PyTorch)
+
+Trains a ResNet-18 multi-output regression model from scratch on `drawers_dataset`
+to count Screws, Rubber Bands, and Screwdrivers across three side-by-side drawers.
+
+Outputs:
+  - Best model weights: drawer_object_counter.pth
+  - Saved plots in ./plots/:
+      01_dataset_preview.png
+      02_training_curves.png
+      03_clustering_before_after.png
+      04_confusion_matrices.png
+      05_visual_validation.png
+
+Dependencies: torch, torchvision, numpy, pillow, matplotlib (no sklearn/pandas needed).
+"""
+
+import csv
+import os
+import random
+import numpy as np
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+from PIL import Image
+from torch.utils.data import Dataset, DataLoader
+from torchvision import models, transforms
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+CSV_COLS     = ["viti", "elastici", "cacciaviti"]           # Must match labels.csv headers
+TARGET_NAMES = ["Screws", "Rubber Bands", "Screwdrivers"]   # English display labels
+MAX_QTY      = [200.0, 100.0, 35.0]                         # Used for 5-bin confusion matrices
+BIN_LABELS   = ["0-20%", "20-40%", "40-60%", "60-80%", "80-100%"]
+
+IMG_SIZE     = (224, 448)   # (H, W) preserves 1:2 aspect ratio of the 3 drawers
+BATCH_SIZE   = 16
+EPOCHS       = 20
+LR           = 3e-4
+SEED         = 42
+
+MODEL_PATH   = "drawer_object_counter.pth"
+PLOTS_DIR    = "plots"
+SHOW_PLOTS   = True         # Set to False if running on a headless server
+
+
+# ==============================================================================
+# DATASET & HELPER FUNCTIONS
+# ==============================================================================
+class DrawerCounterDataset(Dataset):
+    def __init__(self, items, transform):
+        self.items = items
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, idx):
+        path, counts = self.items[idx]
+        img = Image.open(path).convert("RGB")
+        return self.transform(img), torch.tensor(counts, dtype=torch.float32)
+
+
+def find_dataset_dir():
+    if os.path.isfile("labels.csv") and os.path.isdir("images"):
+        return "."
+    if os.path.isfile(os.path.join("drawers_dataset", "labels.csv")):
+        return "drawers_dataset"
+    raise FileNotFoundError(
+        "Could not find 'labels.csv' and 'images/' in '.' or './drawers_dataset'. "
+        "Place this script inside (or next to) your unzipped drawers_dataset folder."
+    )
+
+
+def extract_embeddings_and_preds(net, loader, device):
+    """Extracts 512-D ResNet-18 embeddings (pre-FC), predictions, and ground-truth targets."""
+    net.eval()
+    hook_out, preds_list, targets_list = [], [], []
+
+    def hook_fn(module, inp, out):
+        hook_out.append(inp[0].detach().cpu().numpy())
+
+    handle = net.fc.register_forward_hook(hook_fn)
+    with torch.no_grad():
+        for imgs, targets in loader:
+            out = torch.clamp(net(imgs.to(device)), min=0.0)
+            preds_list.append(out.cpu().numpy())
+            targets_list.append(targets.numpy())
+    handle.remove()
+
+    return (
+        np.concatenate(hook_out, axis=0),
+        np.concatenate(preds_list, axis=0),
+        np.concatenate(targets_list, axis=0),
+    )
+
+
+def pca_2d(X):
+    """Projects (N, D) feature matrix into 2D using pure NumPy SVD."""
+    X_centered = X - X.mean(axis=0, keepdims=True)
+    _, _, Vt = np.linalg.svd(X_centered, full_matrices=False)
+    return X_centered @ Vt[:2].T
+
+
+def values_to_bins(values, max_val, num_bins=5):
+    """Maps continuous counts in [0, max_val] to discrete bin indices 0..num_bins-1."""
+    norm = np.clip(values / max_val, 0.0, 0.999999)
+    return (norm * num_bins).astype(int)
+
+
+def compute_confusion_matrix(y_true, y_pred, num_classes=5):
+    """Computes a (num_classes, num_classes) confusion matrix in pure NumPy."""
+    cm = np.zeros((num_classes, num_classes), dtype=int)
+    for t, p in zip(y_true, y_pred):
+        cm[t, p] += 1
+    return cm
+
+
+# ==============================================================================
+# PLOTTING FUNCTIONS
+# ==============================================================================
+def plot_dataset_preview(samples, save_path):
+    fig, axes = plt.subplots(2, 2, figsize=(14, 7))
+    for ax, (path, counts) in zip(axes.flat, samples[:4]):
+        ax.imshow(Image.open(path))
+        title = " | ".join(f"{name}: {int(c)}" for name, c in zip(TARGET_NAMES, counts))
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.axis("off")
+    fig.suptitle("Dataset Sanity Check (Sample Ground Truth)", fontsize=13, fontweight="bold")
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=150)
+    print(f"[PLOT] Saved {save_path}")
+
+
+def plot_training_curves(history, save_path):
+    val_mae_arr = np.array(history["val_mae"])
+    epochs_x = range(1, len(history["train_loss"]) + 1)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.5))
+    ax1.plot(epochs_x, history["train_loss"], marker="o", linewidth=2)
+    ax1.set_title("Training Loss (Smooth L1)", fontweight="bold")
+    ax1.set_xlabel("Epoch")
+    ax1.set_ylabel("Loss")
+    ax1.grid(True, alpha=0.3)
+
+    for i, name in enumerate(TARGET_NAMES):
+        ax2.plot(epochs_x, val_mae_arr[:, i], marker="o", linewidth=2, label=name)
+    ax2.set_title("Validation MAE per Drawer", fontweight="bold")
+    ax2.set_xlabel("Epoch")
+    ax2.set_ylabel("Mean Absolute Error (items)")
+    ax2.legend()
+    ax2.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=150)
+    print(f"[PLOT] Saved {save_path}")
+
+
+def plot_clustering_before_after(emb_before, emb_after, val_targets, save_path):
+    proj_before = pca_2d(emb_before)
+    proj_after  = pca_2d(emb_after)
+
+    fig, axes = plt.subplots(3, 2, figsize=(13, 14))
+    for row, name in enumerate(TARGET_NAMES):
+        c_vals = val_targets[:, row]
+
+        sc0 = axes[row, 0].scatter(
+            proj_before[:, 0], proj_before[:, 1],
+            c=c_vals, cmap="viridis", s=18, alpha=0.8
+        )
+        axes[row, 0].set_title(f"BEFORE Training — Colored by {name}", fontweight="bold")
+        axes[row, 0].set_xlabel("PC 1")
+        axes[row, 0].set_ylabel("PC 2")
+        axes[row, 0].grid(True, alpha=0.25)
+        plt.colorbar(sc0, ax=axes[row, 0], label=f"True {name} Count")
+
+        sc1 = axes[row, 1].scatter(
+            proj_after[:, 0], proj_after[:, 1],
+            c=c_vals, cmap="viridis", s=18, alpha=0.8
+        )
+        axes[row, 1].set_title(f"AFTER Training — Colored by {name}", fontweight="bold")
+        axes[row, 1].set_xlabel("PC 1")
+        axes[row, 1].set_ylabel("PC 2")
+        axes[row, 1].grid(True, alpha=0.25)
+        plt.colorbar(sc1, ax=axes[row, 1], label=f"True {name} Count")
+
+    fig.suptitle("Feature Space Organization (2D PCA): Before vs. After Training", fontsize=14, fontweight="bold", y=1.01)
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    print(f"[PLOT] Saved {save_path}")
+
+
+def plot_confusion_matrices(val_targets, val_preds, save_path):
+    num_bins = len(BIN_LABELS)
+    fig, axes = plt.subplots(1, 3, figsize=(17, 5))
+
+    for i, (ax, name, max_q) in enumerate(zip(axes, TARGET_NAMES, MAX_QTY)):
+        true_bins = values_to_bins(val_targets[:, i], max_q, num_bins)
+        pred_bins = values_to_bins(val_preds[:, i], max_q, num_bins)
+        cm = compute_confusion_matrix(true_bins, pred_bins, num_classes=num_bins)
+        acc = 100.0 * np.trace(cm) / max(cm.sum(), 1)
+
+        im = ax.imshow(cm, interpolation="nearest", cmap="Blues")
+        ax.set_title(f"{name}\n(5-Bin Accuracy: {acc:.1f}%)", fontweight="bold")
+        ax.set_xticks(range(num_bins))
+        ax.set_yticks(range(num_bins))
+        ax.set_xticklabels(BIN_LABELS, rotation=35, ha="right")
+        ax.set_yticklabels(BIN_LABELS)
+        ax.set_xlabel("Predicted Fill Level")
+        ax.set_ylabel("True Fill Level")
+
+        thresh = cm.max() / 2.0 if cm.max() > 0 else 1.0
+        for r in range(num_bins):
+            for c in range(num_bins):
+                ax.text(
+                    c, r, str(cm[r, c]),
+                    ha="center", va="center",
+                    color="white" if cm[r, c] > thresh else "black",
+                    fontweight="bold" if r == c else "normal",
+                )
+        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+    fig.suptitle("Binned Confusion Matrices per Drawer (Validation Set)", fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=150)
+    print(f"[PLOT] Saved {save_path}")
+
+
+def plot_visual_validation(val_samples, val_preds, save_path):
+    fig, axes = plt.subplots(3, 2, figsize=(15, 11))
+    for idx, ax in enumerate(axes.flat):
+        if idx >= len(val_samples):
+            ax.axis("off")
+            continue
+        path, true_counts = val_samples[idx]
+        pred = val_preds[idx]
+        ax.imshow(Image.open(path).convert("RGB"))
+        lines = [
+            f"TRUE: Screws={int(true_counts[0])}, Bands={int(true_counts[1])}, Screwdrivers={int(true_counts[2])}",
+            f"PRED: Screws={pred[0]:.1f}, Bands={pred[1]:.1f}, Screwdrivers={pred[2]:.1f}",
+        ]
+        ax.set_title("\n".join(lines), fontsize=10, fontweight="bold")
+        ax.axis("off")
+
+    fig.suptitle("Visual Validation on Unseen Images (True vs. Predicted)", fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=150)
+    print(f"[PLOT] Saved {save_path}")
+
+
+# ==============================================================================
+# MAIN PIPELINE
+# ==============================================================================
+def main():
+    # Reproducibility
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+
+    os.makedirs(PLOTS_DIR, exist_ok=True)
+    data_dir = find_dataset_dir()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device} | Dataset root: {os.path.abspath(data_dir)}")
+
+    # 1. Load labels.csv and perform 80/20 split in pure Python
+    samples = []
+    with open(os.path.join(data_dir, "labels.csv"), mode="r", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            img_path = os.path.join(data_dir, "images", row["filename"])
+            if os.path.isfile(img_path):
+                counts = [float(row[col]) for col in CSV_COLS]
+                samples.append((img_path, counts))
+
+    if not samples:
+        raise RuntimeError("No valid images found matching labels.csv.")
+
+    rng = random.Random(SEED)
+    rng.shuffle(samples)
+    split_idx     = max(1, int(len(samples) * 0.8))
+    train_samples = samples[:split_idx]
+    val_samples   = samples[split_idx:]
+    print(f"Loaded {len(samples)} images | Train: {len(train_samples)} | Val: {len(val_samples)}")
+
+    # NOTE: No RandomHorizontalFlip — flipping would swap Left (Screws) and Right (Screwdrivers) drawers
+    train_tf = transforms.Compose([
+        transforms.Resize(IMG_SIZE),
+        transforms.RandomRotation(4),
+        transforms.ColorJitter(brightness=0.25, contrast=0.25, saturation=0.2),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+    val_tf = transforms.Compose([
+        transforms.Resize(IMG_SIZE),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+
+    train_loader = DataLoader(DrawerCounterDataset(train_samples, train_tf), batch_size=BATCH_SIZE, shuffle=True)
+    val_loader   = DataLoader(DrawerCounterDataset(val_samples, val_tf), batch_size=BATCH_SIZE, shuffle=False)
+
+    # 2. Save dataset preview plot
+    plot_dataset_preview(train_samples, os.path.join(PLOTS_DIR, "01_dataset_preview.png"))
+
+    # 3. Initialize ResNet-18 multi-output regression model
+    model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+    model.fc = nn.Linear(model.fc.in_features, len(TARGET_NAMES))
+    model = model.to(device)
+
+    # 4. Capture BEFORE-training embeddings on validation set
+    print("Extracting BEFORE-training embeddings...")
+    emb_before, _, _ = extract_embeddings_and_preds(model, val_loader, device)
+
+    # 5. Train from scratch (fine-tuning pretrained backbone)
+    criterion = nn.SmoothL1Loss()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
+
+    history = {"train_loss": [], "val_mae": []}
+    best_val_mae = float("inf")
+
+    print(f"\nStarting training for {EPOCHS} epochs on {device}...\n")
+    for epoch in range(1, EPOCHS + 1):
+        model.train()
+        running_loss = 0.0
+        for imgs, targets in train_loader:
+            imgs, targets = imgs.to(device), targets.to(device)
+            optimizer.zero_grad()
+            preds = model(imgs)
+            loss = criterion(preds, targets)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item() * imgs.size(0)
+        scheduler.step()
+
+        model.eval()
+        abs_err_sum = torch.zeros(len(TARGET_NAMES), device=device)
+        total = 0
+        with torch.no_grad():
+            for imgs, targets in val_loader:
+                imgs, targets = imgs.to(device), targets.to(device)
+                preds = torch.clamp(model(imgs), min=0.0)
+                abs_err_sum += torch.abs(preds - targets).sum(dim=0)
+                total += imgs.size(0)
+
+        train_loss = running_loss / len(train_samples)
+        mae_per_item = (abs_err_sum / total).cpu().numpy()
+        mean_mae = float(mae_per_item.mean())
+
+        history["train_loss"].append(train_loss)
+        history["val_mae"].append(mae_per_item)
+
+        saved_flag = ""
+        if mean_mae < best_val_mae:
+            best_val_mae = mean_mae
+            torch.save(model.state_dict(), MODEL_PATH)
+            saved_flag = " *saved*"
+
+        print(
+            f"Epoch {epoch:02d}/{EPOCHS} | Train Loss: {train_loss:.3f} | "
+            f"Val MAE -> Screws: {mae_per_item[0]:.2f}, Bands: {mae_per_item[1]:.2f}, "
+            f"Screwdrivers: {mae_per_item[2]:.2f}{saved_flag}"
+        )
+
+    print(f"\nTraining complete. Best checkpoint saved to: {MODEL_PATH}")
+
+    # 6. Load best checkpoint and extract AFTER-training embeddings & predictions
+    print("Loading best checkpoint for final evaluation...")
+    model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
+    emb_after, val_preds, val_targets = extract_embeddings_and_preds(model, val_loader, device)
+
+    final_mae = np.abs(val_preds - val_targets).mean(axis=0)
+    print("\n" + "=" * 60)
+    print("FINAL VALIDATION RESULTS (BEST CHECKPOINT)")
+    for name, mae in zip(TARGET_NAMES, final_mae):
+        print(f"  {name:<14}: MAE = {mae:.2f} items")
+    print("=" * 60 + "\n")
+
+    # 7. Generate and save all evaluation plots
+    plot_training_curves(history, os.path.join(PLOTS_DIR, "02_training_curves.png"))
+    plot_clustering_before_after(emb_before, emb_after, val_targets, os.path.join(PLOTS_DIR, "03_clustering_before_after.png"))
+    plot_confusion_matrices(val_targets, val_preds, os.path.join(PLOTS_DIR, "04_confusion_matrices.png"))
+    plot_visual_validation(val_samples, val_preds, os.path.join(PLOTS_DIR, "05_visual_validation.png"))
+
+    if SHOW_PLOTS:
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()
